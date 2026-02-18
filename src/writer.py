@@ -1,12 +1,13 @@
 import struct
-import csv
 import zlib
+import csv
 
-
-MAGIC_NUMBER = b"COLM"
-VERSION = 1
-
+# Column type IDs
 TYPE_INT32 = 1
+TYPE_FLOAT64 = 2
+
+MAGIC = b"CCF1"  # Custom columnar file magic number
+VERSION = 1
 
 
 class CustomWriter:
@@ -14,98 +15,85 @@ class CustomWriter:
         self.output_file = output_file
 
     def detect_type(self, column_values):
-        # Simple type detection (only INT32 for now)
+        """Detect INT32 or FLOAT64 based on column values"""
         try:
             for value in column_values:
                 int(value)
             return TYPE_INT32
         except ValueError:
+            pass
+
+        try:
+            for value in column_values:
+                float(value)
+            return TYPE_FLOAT64
+        except ValueError:
             return None
 
     def write(self, csv_file_path):
-
+        """Write CSV data into custom binary columnar format"""
         # Read CSV
-        with open(csv_file_path, "r", newline="", encoding="utf-8") as csv_file:
-            reader = list(csv.reader(csv_file))
-            headers = reader[0]
-            rows = reader[1:]
+        with open(csv_file_path, newline="", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            header = next(reader)
+            rows = list(reader)
 
-        row_count = len(rows)
-        column_count = len(headers)
+        num_rows = len(rows)
+        num_columns = len(header)
 
-        # Convert rows → columns
+        # Transpose columns
         columns = list(zip(*rows))
 
+        column_metadata = []
+
         with open(self.output_file, "wb") as f:
+            # Write header magic + version
+            f.write(MAGIC)
+            f.write(struct.pack("<B", VERSION))  # 1 byte
+            f.write(struct.pack("<Q", num_rows))  # uint64 total rows
+            f.write(struct.pack("<H", num_columns))  # uint16 total columns
 
-            # -------- HEADER --------
-            f.write(MAGIC_NUMBER)
-            f.write(struct.pack("<B", VERSION))
-            f.write(struct.pack("<I", row_count))
-            f.write(struct.pack("<I", column_count))
+            # Reserve space for column metadata
+            header_offset = f.tell()
+            f.seek(header_offset + num_columns * 100)  # Temporary large space
 
-            metadata_positions = []
-
-            # Reserve space for metadata (we'll fill later)
-            for col_name in headers:
-                name_bytes = col_name.encode("utf-8")
-                name_len = len(name_bytes)
-
-                # Name length + name + type + offset + sizes
-                metadata_positions.append(f.tell())
-
-                f.write(struct.pack("<B", name_len))
-                f.write(name_bytes)
-
-                f.write(struct.pack("<B", 0))  # placeholder for type
-                f.write(struct.pack("<Q", 0))  # placeholder offset
-                f.write(struct.pack("<Q", 0))  # placeholder compressed size
-                f.write(struct.pack("<Q", 0))  # placeholder uncompressed size
-
-            column_metadata = []
-
-            # -------- WRITE COLUMN BLOCKS --------
-            for i, column in enumerate(columns):
-
-                column_values = list(column)
-                col_type = self.detect_type(column_values)
+            # Write column data blocks
+            for col_idx, col_name in enumerate(header):
+                col_values = list(columns[col_idx])
+                col_type = self.detect_type(col_values)
 
                 if col_type == TYPE_INT32:
-
-                    # Convert to binary
-                    raw_data = b"".join(
-                        struct.pack("<i", int(value))
-                        for value in column_values
-                    )
-
-                    uncompressed_size = len(raw_data)
-
-                    # Compress
-                    compressed_data = zlib.compress(raw_data)
-                    compressed_size = len(compressed_data)
-
-                    block_offset = f.tell()
-
-                    # Write compressed block
-                    f.write(compressed_data)
-
-                    column_metadata.append(
-                        (col_type, block_offset, compressed_size, uncompressed_size)
-                    )
-
+                    raw_bytes = b"".join(struct.pack("<i", int(v)) for v in col_values)
+                elif col_type == TYPE_FLOAT64:
+                    raw_bytes = b"".join(struct.pack("<d", float(v)) for v in col_values)
                 else:
-                    raise ValueError("Currently only INT32 supported in Step 3")
+                    raise ValueError(
+                        f"Unsupported type in column '{col_name}', only INT32/FLOAT64 allowed"
+                    )
 
-            # -------- UPDATE METADATA --------
-            for i, meta_pos in enumerate(metadata_positions):
+                uncompressed_size = len(raw_bytes)
+                compressed_bytes = zlib.compress(raw_bytes)
+                compressed_size = len(compressed_bytes)
+                block_offset = f.tell()
+                f.write(compressed_bytes)
 
-                col_type, offset, comp_size, uncomp_size = column_metadata[i]
+                column_metadata.append(
+                    {
+                        "name": col_name,
+                        "type_id": col_type,
+                        "block_offset": block_offset,
+                        "compressed_size": compressed_size,
+                        "uncompressed_size": uncompressed_size,
+                    }
+                )
 
-                f.seek(meta_pos + 1 + len(headers[i].encode("utf-8")))
-
-                f.write(struct.pack("<B", col_type))
-                f.write(struct.pack("<Q", offset))
-                f.write(struct.pack("<Q", comp_size))
-                f.write(struct.pack("<Q", uncomp_size))
-
-        print("INT32 column written and compressed successfully!")
+            # Go back and write column metadata
+            f.seek(header_offset)
+            for meta in column_metadata:
+                name_bytes = meta["name"].encode("utf-8")
+                f.write(struct.pack("<H", len(name_bytes)))  # Name length
+                f.write(name_bytes)  # Name bytes
+                f.write(struct.pack("<B", meta["type_id"]))  # Type
+                f.write(struct.pack("<Q", meta["uncompressed_size"]))  # Original size
+                f.write(struct.pack("<Q", meta["compressed_size"]))  # Compressed size
+                f.write(struct.pack("<Q", meta["block_offset"]))  # Offset of block
